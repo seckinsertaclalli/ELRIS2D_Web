@@ -152,13 +152,161 @@ def _model_payload(inv: Inversion):
     out = {"x0": b[:, 3].tolist(), "x1": b[:, 4].tolist(),
            "z0": tops[lay].tolist(), "z1": mg.layer_depths[lay].tolist(),
            "layer": lay.tolist(), "nblocks": int(mg.nblocks),
-           "layer_depths": mg.layer_depths.tolist(), "col_edges": mg.col_edges.tolist()}
+           "layer_depths": mg.layer_depths.tolist(), "col_edges": mg.col_edges.tolist(),
+           "kind": mg.kind}
+    if mg.cells is not None:   # Voronoi / üçgen: çokgen köşeleri ve ağırlık merkezleri
+        c = mg.cells
+        out["polys"] = [np.round(p, 4).ravel().tolist() for p in c.polys]
+        out["cx"] = np.round(c.centroids[:, 0], 4).tolist()
+        out["cz"] = np.round(c.centroids[:, 1], 4).tolist()
+        out["z0"] = [float(p[:, 1].min()) for p in c.polys]
+        out["z1"] = [float(p[:, 1].max()) for p in c.polys]
+        out["box"] = list(c.box)
     return out
+
+
+def _smooth_poly(m: dict, vals, xr=None, nx=360, nz=140, log=True, support=2.0):
+    """Çokgen hücreli modelden pürüzsüz ızgara: kompakt destekli çekirdeklerle
+    ağırlıklı ortalama (Shepard / Nadaraya–Watson, Wendland C2 çekirdeği).
+
+    Her hücrenin çekirdek yarıçapı kendi boyutuyla orantılıdır:
+    R_i = support × √alan_i  (yüzeydeki küçük hücrelerde dar, derindeki büyük
+    hücrelerde geniş).  Çekirdek R dışında tam sıfır ve her hücrede sabit
+    olduğundan alan her yerde süreklidir: doğrusal Delaunay enterpolasyonundaki
+    ince uzun üçgenler ve en-yakın-k kesmesinden doğan sıçramalar (konturlarda
+    "noktacıklar", tırtıklar) oluşmaz.  Gerçek (eşit ölçekli) x–z kullanılır."""
+    from scipy.spatial import cKDTree
+    cx, cz = np.asarray(m["cx"], float), np.asarray(m["cz"], float)
+    v = np.asarray(vals, float)
+    v = np.log10(np.maximum(v, 1e-12)) if log else v
+    x0, x1, zb = m["box"]
+    if xr is None:
+        xr = (x0, x1)
+    # hücre boyutu = √alan (çokgen köşelerinden)
+    area = np.empty(len(cx))
+    for i, p in enumerate(m["polys"]):
+        P = np.asarray(p, float).reshape(-1, 2)
+        area[i] = 0.5 * abs(np.dot(P[:, 0], np.roll(P[:, 1], -1)) - np.dot(P[:, 1], np.roll(P[:, 0], -1)))
+    R = support * np.sqrt(np.maximum(area, 1e-12))
+    gx = np.linspace(xr[0], xr[1], nx)
+    gz = np.linspace(0.0, zb, nz)
+    X, Z = np.meshgrid(gx, gz)
+    q = np.column_stack([X.ravel(), Z.ravel()])
+    k = min(64, len(cx))
+    d, idx = cKDTree(np.column_stack([cx, cz])).query(q, k=k)
+    d, idx = d.reshape(len(q), k), idx.reshape(len(q), k)
+    t = np.clip(d / R[idx], 0.0, 1.0)
+    w = (1 - t) ** 4 * (4 * t + 1)                     # Wendland C2, R dışında 0
+    ws = w.sum(1)
+    G = np.where(ws > 0, (w * v[idx]).sum(1) / np.where(ws > 0, ws, 1), v[idx[:, 0]])
+    return {"x0": float(gx[0]), "x1": float(gx[-1]), "z0": 0.0, "z1": zb, "nx": nx, "nz": nz,
+            "log10": [round(float(t), 5) for t in G]}
+
+
+def _smooth_any(m: dict, vals, xr=None, log=True):
+    if m.get("kind") in ("voronoi", "triangle") and "cx" in m:
+        return _smooth_poly(m, vals, xr=xr, log=log)
+    return _smooth_blocks(m, vals, xr=xr, log=log)
 
 
 def _smooth_model(inv: Inversion, rho, log=True):
     el = inv.s.electrodes()[:, 0]
-    return _smooth_blocks(_model_payload(inv), rho, xr=(float(el.min()), float(el.max())), log=log)
+    return _smooth_any(_model_payload(inv), rho, xr=(float(el.min()), float(el.max())), log=log)
+
+
+# ---------------------------------------------------------------- sonuç kaydı
+RESULT_EXT = ".elris2d.json"
+RESULT_VERSION = 1
+
+
+def _result_paths(data_path: str) -> list[str]:
+    """Sonuç dosyasının aday yerleri: veri dosyasının yanı, yoksa kullanıcı klasörü."""
+    import hashlib
+    side = os.path.splitext(data_path)[0] + RESULT_EXT
+    h = hashlib.sha1(os.path.normcase(os.path.abspath(data_path)).encode("utf-8")).hexdigest()[:16]
+    home = os.path.join(os.path.expanduser("~"), ".elris2d", "results",
+                        f"{os.path.splitext(os.path.basename(data_path))[0]}_{h}{RESULT_EXT}")
+    return [side, home]
+
+
+def _find_result(data_path: str) -> str | None:
+    for p in _result_paths(data_path):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _g(v):  # 6 anlamlı basamak: dosya küçük kalır
+    return None if v is None or not np.isfinite(v) else float(f"{v:.6g}")
+
+
+def _save_result(job: dict) -> str | None:
+    """Biten ters çözümü JSON olarak kaydeder; kaydedilen yolu döndürür."""
+    import json
+    path = job["path"]
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    rec = {
+        "format": "ELRIS2D_Web result", "version": RESULT_VERSION, "app_version": __version__,
+        "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "data": {"name": os.path.basename(path), "size": st.st_size, "mtime": st.st_mtime},
+        "options": job.get("opts", {}), "mask": job.get("mask", []), "status": job["status"],
+        "mesh": job.get("mesh"), "model": job["model"], "keep": job["keep"],
+        "history": [{"it": h["it"], "rms": _g(h["rms"]), "lam": _g(h.get("lam")), "time": _g(h.get("time")),
+                     "step": _g(h.get("step")), "rho": [_g(v) for v in h["rho"]],
+                     "calc": [_g(v) for v in h["calc"]]} for h in job["history"]],
+        "sens": [_g(v) for v in job["sens"]] if job.get("sens") is not None else None,
+        "ip": None if not job.get("ip") else {"m": [_g(v) for v in job["ip"]["m"]],
+                                              "calc": [_g(v) for v in job["ip"]["calc"]],
+                                              "rms": _g(job["ip"]["rms"])},
+    }
+    txt = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+    for p in _result_paths(path):
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            tmp = p + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(txt)
+            os.replace(tmp, p)
+            # eski konumda kalmış kayıt varsa (ör. önceden yazılamayan klasör) güncel olanı tek bırak
+            for q in _result_paths(path):
+                if q != p and os.path.isfile(q):
+                    try:
+                        os.remove(q)
+                    except OSError:
+                        pass
+            return p
+        except OSError:
+            continue
+    return None
+
+
+def _load_result(data_path: str) -> dict | None:
+    """Kayıtlı sonucu okuyup bir iş (JOBS) olarak kaydeder; istemci için özet döndürür."""
+    import json
+    p = _find_result(data_path)
+    if not p:
+        return None
+    try:
+        with open(p, encoding="utf-8") as fh:
+            rec = json.load(fh)
+        if rec.get("format") != "ELRIS2D_Web result" or not rec.get("history"):
+            return None
+        st = os.stat(data_path)
+        d = rec.get("data", {})
+        stale = d.get("size") != st.st_size or abs(d.get("mtime", 0) - st.st_mtime) > 2
+        jid = "kayit-" + uuid.uuid4().hex[:8]
+        JOBS[jid] = {"status": rec.get("status", "bitti"), "history": rec["history"], "path": data_path,
+                     "opts": rec.get("options", {}), "mask": rec.get("mask", []), "model": rec["model"],
+                     "keep": rec["keep"], "sens": rec.get("sens"), "ip": rec.get("ip"),
+                     "mesh": rec.get("mesh"), "created": time.time(), "file": p}
+        return {"job": jid, "file": p, "saved": rec.get("saved"), "stale": stale,
+                "options": rec.get("options", {}), "mask": rec.get("mask", []),
+                "status": rec.get("status", "bitti")}
+    except Exception:
+        return None
 
 
 def _apply_mask(s, mask):
@@ -243,6 +391,7 @@ def browse():
                     elif e.name.lower().endswith(DATA_EXT):
                         st = e.stat()
                         files.append({"name": e.name, "size": st.st_size, "mtime": st.st_mtime,
+                                      "has_result": _find_result(e.path) is not None,
                                       **_quick_header(e.path)})
                 except OSError:
                     pass
@@ -269,6 +418,7 @@ def load():
         p["pseudo_ip"] = None
     p["path"] = path
     p["name"] = os.path.basename(path)
+    p["saved"] = _load_result(path)   # kayıtlı ters çözüm sonucu (varsa)
     return jsonify(p)
 
 
@@ -306,7 +456,12 @@ def _run_job(jid: str, path: str, opts: dict, mask: list):
             if r is not None:
                 mm, calc, rms = r
                 job["ip"] = {"m": mm.tolist(), "calc": calc.tolist(), "rms": rms}
-        job["status"] = "iptal" if inv.cancelled else "bitti"
+        final = "iptal" if inv.cancelled else "bitti"
+        job["status"] = final   # _save_result bu durumu da kaydeder
+        if len(job["history"]) > 1:
+            job["status"] = "kaydediliyor"   # istemci dosya yolu hazır olmadan 'bitti' görmesin
+            job["file"] = _save_result({**job, "status": final})
+        job["status"] = final
     except Exception as e:
         job["status"] = "hata"
         job["error"] = f"{e}"
@@ -318,7 +473,7 @@ def invert():
     js = request.json
     jid = uuid.uuid4().hex[:10]
     JOBS[jid] = {"status": "sırada", "history": [], "path": js["path"], "opts": js.get("options", {}),
-                 "created": time.time()}
+                 "mask": sorted(int(i) for i in js.get("mask", [])), "created": time.time()}
     th = threading.Thread(target=_run_job, args=(jid, js["path"], js.get("options", {}), js.get("mask", [])),
                           daemon=True)
     th.start()
@@ -340,6 +495,7 @@ def job_status(jid):
         out["sens"] = job.get("sens")
         out["smooth"] = job.get("smooth")
         out["ip"] = job.get("ip")
+        out["file"] = job.get("file")
     return jsonify(out)
 
 
@@ -352,11 +508,11 @@ def grid():
 
 @app.post("/api/smooth")
 def smooth_generic():
-    """Herhangi bir katmanlı blok modeli için pürüzsüz ızgara."""
+    """Herhangi bir blok / çokgen hücreli model için pürüzsüz ızgara."""
     js = request.json
     xr = js.get("xr")
-    return jsonify(_smooth_blocks(js["model"], js["v"], xr=tuple(xr) if xr else None,
-                                  log=not js.get("linear")))
+    return jsonify(_smooth_any(js["model"], js["v"], xr=tuple(xr) if xr else None,
+                               log=not js.get("linear")))
 
 
 @app.post("/api/job/<jid>/smooth")
@@ -386,15 +542,27 @@ def export(jid):
     fmt = request.args.get("fmt", "xyz")
     it = int(request.args.get("it", len(job["history"]) - 1))
     h = job["history"][it]
-    inv = job["inv"]
     m = job["model"]
     name = os.path.splitext(os.path.basename(job["path"]))[0]
     buf = io.StringIO()
     if fmt == "xyz":
         buf.write("x\tderinlik\tozdirenc_ohmm\n")
         for i in range(m["nblocks"]):
-            buf.write(f"{0.5 * (m['x0'][i] + m['x1'][i]):.4f}\t{0.5 * (m['z0'][i] + m['z1'][i]):.4f}\t{h['rho'][i]:.4f}\n")
+            if "cx" in m:   # çokgen hücre: ağırlık merkezi
+                x, z = m["cx"][i], m["cz"][i]
+            else:
+                x, z = 0.5 * (m['x0'][i] + m['x1'][i]), 0.5 * (m['z0'][i] + m['z1'][i])
+            buf.write(f"{x:.4f}\t{z:.4f}\t{h['rho'][i]:.4f}\n")
         fn = f"{name}_model_it{it}.xyz"
+    elif fmt == "blocks" and "polys" in m:
+        # çokgen hücreler: köşe listesi (x1 z1; x2 z2; ...) + değer
+        buf.write("hucre,merkez_x,merkez_z,ozdirenc_ohmm,duyarlilik,koseler_x_z\n")
+        sens = job.get("sens") or [0] * m["nblocks"]
+        for i in range(m["nblocks"]):
+            p = m["polys"][i]
+            verts = ";".join(f"{p[k]:.4f} {p[k + 1]:.4f}" for k in range(0, len(p), 2))
+            buf.write(f"{i},{m['cx'][i]:.4f},{m['cz'][i]:.4f},{h['rho'][i]:.4f},{sens[i]:.5f},\"{verts}\"\n")
+        fn = f"{name}_hucreler_it{it}.csv"
     elif fmt == "blocks":
         buf.write("x_sol,x_sag,z_ust,z_alt,ozdirenc_ohmm,duyarlilik\n")
         sens = job.get("sens") or [0] * m["nblocks"]
@@ -402,7 +570,10 @@ def export(jid):
             buf.write(f"{m['x0'][i]:.4f},{m['x1'][i]:.4f},{m['z0'][i]:.4f},{m['z1'][i]:.4f},{h['rho'][i]:.4f},{sens[i]:.5f}\n")
         fn = f"{name}_bloklar_it{it}.csv"
     elif fmt == "data":
-        s = inv.s
+        # veri her zaman dosyadan (kayıttan yüklenen sonuçlarda bellekte ters çözüm nesnesi yok)
+        s = read_dat(job["path"])
+        if job.get("mask"):
+            s, _ = _apply_mask(s, job["mask"])
         dd = median_depth(s)
         mid = s.midpoints()
         buf.write("A,B,M,N,x_orta,derinlik,olculen,hesaplanan,fark_yuzde\n")
@@ -433,6 +604,76 @@ def save_to_disk():
                 fh.write(r.get_data(as_text=True))
             out.append(p)
     return jsonify({"saved": out})
+
+
+@app.post("/api/ml/tahmin")
+def ml_tahmin():
+    """ML ile sonraki ölçümü tahmin et.
+
+    Gövde: {"veri": [f1, f2, ...], "pencere": 15, "epoch": 200}
+    Dönüş: {"tahmin": float, "parametre": int}
+    """
+    from elris2d_web.core.ml import TahminAgı, MLOptions
+
+    js = request.json
+    veri = np.array(js["veri"], dtype=np.float32)
+    pencere = int(js.get("pencere", 15))
+    epoch = int(js.get("epoch", 200))
+
+    if len(veri) <= pencere:
+        return jsonify({"error": f"En az {pencere + 1} veri noktası gerekli"}), 400
+
+    ml = TahminAgı(pencere=pencere)
+    X, y = ml.hazirla(veri)
+    if X is None:
+        return jsonify({"error": "Veri yetersiz"}), 400
+    ml.egit(veri, MLOptions(epoch=epoch))
+
+    tahmin = ml.tahmin(veri[-pencere:])
+    return jsonify({
+        "tahmin": float(tahmin),
+        "parametre": ml.parametre_sayisi,
+        "pencere": pencere,
+    })
+
+
+@app.post("/api/ml/egit")
+def ml_egit():
+    """ML modelini eğit ve döngü sonucunu döndür.
+
+    Gövde: {"veri": [f1, f2, ...], "pencere": 15, "epoch": 300}
+    Dönüş: {"tahminler": [...], "mae": float, "parametre": int}
+    """
+    from elris2d_web.core.ml import TahminAgı, MLOptions
+
+    js = request.json
+    veri = np.array(js["veri"], dtype=np.float32)
+    pencere = int(js.get("pencere", 15))
+    epoch = int(js.get("epoch", 300))
+
+    if len(veri) <= pencere + 1:
+        return jsonify({"error": f"En az {pencere + 2} veri noktası gerekli"}), 400
+
+    ml = TahminAgı(pencere=pencere)
+    X, y = ml.hazirla(veri)
+    if X is None:
+        return jsonify({"error": "Veri yetersiz"}), 400
+    ml.egit(veri, MLOptions(epoch=epoch))
+
+    # tüm veri için tahmin
+    tahminler = []
+    for i in range(pencere, len(veri)):
+        t = ml.tahmin(veri[i - pencere:i])
+        tahminler.append(t)
+
+    mae = float(np.mean(np.abs(np.array(tahminler) - veri[pencere:])))
+
+    return jsonify({
+        "tahminler": tahminler,
+        "mae": mae,
+        "parametre": ml.parametre_sayisi,
+        "pencere": pencere,
+    })
 
 
 def main(argv: list[str] | None = None) -> None:

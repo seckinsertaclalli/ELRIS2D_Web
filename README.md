@@ -11,6 +11,15 @@ Gauss-Newton, 2.5D finite-element forward model) with a local browser UI.*
 
 ## Kurulum
 
+**Windows – hazır program (Python gerekmez)**
+
+[**ELRIS2D_Web.exe indir**](https://github.com/irfanakca/ELRIS2D_Web/releases/latest/download/ELRIS2D_Web.exe)
+(tek dosya, ~50 MB · [tüm sürümler](https://github.com/irfanakca/ELRIS2D_Web/releases))
+
+İndirip çift tıklayın; tarayıcıda arayüz açılır. Açılan konsol penceresi kapanınca
+program da kapanır. Exe dijital olarak imzalı olmadığından Windows SmartScreen ilk
+açılışta uyarı verebilir: *Ek bilgi → Yine de çalıştır*.
+
 **pip**
 
 ```bash
@@ -40,15 +49,38 @@ python -m elris2d_web               # kurulum yapmadan, kaynak klasörden
 
 Windows'ta kaynak klasördeki `ELRIS2D_Web.bat` dosyasına çift tıklamak da yeterlidir.
 
+## Örnek veriler
+
+`samples/` klasöründe CERES cihazıyla toplanmış beş gerçek saha ölçümü vardır
+(genel dizilim .DAT biçimi). Depoyla birlikte iner; exe ise bunları ilk açılışta
+`%USERPROFILE%\ELRIS2D_Web\ornekler` klasörüne kopyalar ve gezgini orada açar.
+
+| Dosya | Elektrot | Veri | Aralık (m) | Varsayılan ayarlarla RMS |
+|---|---|---|---|---|
+| `01_ANTALYA_0134.dat` | 136 | 1000 | 10 | 37,6 → 4,4 % |
+| `02_ERT_0174.dat` | 40 | 155 | 5 | 37,8 → 4,8 % |
+| `03_ISPARTA_0003.dat` | 48 | 357 | 5 | 58,8 → 3,0 % |
+| `04_BOLU_002.dat` | 64 | 651 | 10 | 25,6 → 5,5 % |
+| `05_ERT_0155_ANKARA.dat` | 48 | 304 | 1 | 26,4 → 2,1 % |
+
+```bash
+elris2d-web --dir samples
+```
+
 ## Özellikler
 
 * Dizilimler: Wenner (α, β, γ), pol-pol, dipol-dipol, pol-dipol (ileri/geri),
   Wenner-Schlumberger, genel dizilim; IP, topografya, uzak elektrot
 * L2 / L1 (robust) veri ve model kısıtları, sönüm takvimi, çizgi araması, quasi-Newton
+* Model hücreleri: dikdörtgen bloklar, Voronoi çokgenleri ya da üçgenler
+  (düzensiz yerleşim, derinlikle büyüyen hücreler; ileri çözüm aynı FEM ağında)
 * Ölçülen / hesaplanan yapma kesitler ve model; gerçek ölçek, duyarlılık maskesi,
-  renk paletleri (ters çevrilebilir)
+  renk paletleri (ters çevrilebilir), veri ve model için ayrı (oto/elle) renk ölçekleri,
+  kesitlerin sağında dikey renk çubukları, değer etiketli kontur çizgileri
 * Veri ayıklama (tıkla/sürükle), hatalı veri çıkarma, XYZ / blok / veri dışa aktarma, PNG
 * Açık / koyu tema, klavye kısayolları
+* **ML destekli akıllı ölçüm**: kayan pencere MLP ile ölçüm öncesi tahmin,
+  sapma kontrolü, tekrar ölçüm ve online öğrenme (saf NumPy, ek bağımlılık yok)
 
 Henüz desteklenmeyenler: kuyu (borehole) verileri, ekvatoryal dipol-dipol.
 
@@ -60,7 +92,41 @@ Henüz desteklenmeyenler: kuyu (borehole) verileri, ekvatoryal dipol-dipol.
 | `elris2d_web/core/fwd.py` | 2.5B FEM ileri çözüm, karışık sınır koşulu, dalga sayısı kuadratürü, sayısal geometrik faktör, karşıtlık ilkesiyle Jacobian |
 | `elris2d_web/core/fastlapack.py` | Bantlı Cholesky (LAPACK dpbtrf/dpbtrs) — ctypes ile GIL'siz, çok çekirdekli; bulunamazsa scipy'ye düşer |
 | `elris2d_web/core/inversion.py` | Düzgünlük kısıtlı Gauss-Newton, L1/L2, Broyden, doğrusal IP ters çözümü |
+| `elris2d_web/core/ml.py` | ML destekli akıllı ölçüm: kayan pencere MLP tahmin ağı, sapma kontrolü, tekrar ölçüm, online öğrenme |
 | `elris2d_web/server.py`, `elris2d_web/web/` | Yerel web sunucusu ve arayüz |
+
+## ML Destekli Akıllı Ölçüm
+
+ERT ölçüm sırasında her elektrot çiftinden önce ML modeli sıradaki ölçümü
+tahmin eder. Tahmin ile gerçek ölçüm karşılaştırılır; sapma büyükse (gürültü,
+elektrot temas sorunu) tekrar ölçüm yapılır. Böylece:
+
+* **Bozuk elektrot tespiti**: normal aralık dışındaki ölçümler yakalanır
+* **Gürültü azaltma**: şüpheli ölçümler tekrar okunarak ortalaması alınır
+* **Online öğrenme**: her yeni ölçümle model güncellenir
+* **Gerçek zamanlı kontrol**: ters çözüm beklenmeden anormal veri tespit edilir
+
+```python
+from elris2d_web.core.ml import TahminAgı, MLOptions, AkilliOlcum
+
+# basit kullanım
+ml = TahminAgı(pencere=15)
+ml.egit(veri, MLOptions(epoch=300))
+tahmin = ml.tahmin(veri[-15:])
+
+# akıllı ölçüm döngüsü
+opts = MLOptions(pencere=15, epoch=300, esik=0.08)
+olcum = AkilliOlcum(olcum_fonksiyonu, n_toplam, opts)
+sonuc = olcum.calistir()
+print(f"MAE: {sonuc.mae:.4f}")
+```
+
+```bash
+# web API
+curl -X POST http://127.0.0.1:8765/api/ml/tahmin \
+  -H "Content-Type: application/json" \
+  -d '{"veri": [100,110,...], "pencere": 15, "epoch": 200}'
+```
 
 ## Test
 
